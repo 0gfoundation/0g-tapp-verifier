@@ -8,8 +8,8 @@
 //! against the signed RTMRs — while the boot-chain comparison happens locally
 //! against published reference values.
 //!
-//! Everything read below comes out of `ear.veraison.annotated-evidence`, i.e. out
-//! of the AS's signed token, not from a second unauthenticated channel.
+//! Everything read below comes out of the AS's signed token — its TDX claims, see
+//! [`tdx_claims`] — not from a second unauthenticated channel.
 
 use anyhow::{anyhow, Context, Result};
 use base64::Engine;
@@ -500,6 +500,23 @@ async fn evaluate(as_endpoint: &str, evidence: &[u8]) -> Result<Value> {
 
 /// Check one node: fetch evidence, verify the quote via the AS, identify the
 /// image, and collect the runtime event log.
+
+/// The TDX claims of the AS's token, in either of the layouts the AS has used: the dotted one
+/// (`ear.veraison.annotated-evidence` → `tdx`) the deployed trustee emits, or the underscored
+/// one (`ear_attester_claims` → `claims`, with `tee` naming the platform) newer trustee builds
+/// emit. tapp-cli reads both the same way; reading one only, an AS upgrade would fail every
+/// node.
+pub(crate) fn tdx_claims(cpu: &Value) -> Option<&Value> {
+    cpu.pointer("/ear.veraison.annotated-evidence/tdx").or_else(|| {
+        let attester = cpu.get("ear_attester_claims")?;
+        attester["tee"]
+            .as_str()
+            .is_none_or(|t| t == "tdx")
+            .then(|| attester.get("claims"))
+            .flatten()
+    })
+}
+
 pub async fn check_node(
     tee_url: &str,
     app_id: &str,
@@ -523,8 +540,7 @@ pub async fn check_node(
     let cpu = claims
         .pointer("/submods/cpu0")
         .ok_or_else(|| CheckError::Verifier(anyhow!("token has no cpu0 submodule")))?;
-    let tdx = cpu
-        .pointer("/ear.veraison.annotated-evidence/tdx")
+    let tdx = tdx_claims(cpu)
         .ok_or_else(|| CheckError::Verifier(anyhow!("token has no tdx evidence")))?;
     let logs: Vec<Value> = tdx
         .get("uefi_event_logs")
@@ -593,6 +609,20 @@ fn quote_freshness(runtime: Option<&Value>, expected_nonce: &[u8]) -> Option<boo
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn tdx_claims_are_read_in_either_token_layout() {
+        let claims = serde_json::json!({"tcb_status": "UpToDate"});
+        let dotted = serde_json::json!({"ear.veraison.annotated-evidence": {"tdx": claims}});
+        let underscored = serde_json::json!({"ear_attester_claims": {"tee": "tdx", "claims": claims}});
+        let untagged = serde_json::json!({"ear_attester_claims": {"claims": claims}});
+        let other = serde_json::json!({"ear_attester_claims": {"tee": "snp", "claims": claims}});
+        assert_eq!(super::tdx_claims(&dotted), Some(&claims));
+        assert_eq!(super::tdx_claims(&underscored), Some(&claims));
+        assert_eq!(super::tdx_claims(&untagged), Some(&claims));
+        assert_eq!(super::tdx_claims(&other), None);
+        assert_eq!(super::tdx_claims(&serde_json::json!({})), None);
+    }
     use super::*;
     use serde_json::json;
 
