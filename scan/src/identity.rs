@@ -12,7 +12,12 @@ use sha2::{Digest, Sha256};
 
 use crate::attest::RuntimeEvent;
 
+/// A commitment to a version-1 KMS key (the KMS's BLS master alone).
 pub const COMMITMENT_SCHEME: &str = "poseidon-bn254-4-v1";
+/// A commitment to a version-2 KMS key (the BLS master and the KMS's symmetric master K
+/// together; tapp-server >= 0.12.0): the same relation under its own context tag. An app
+/// moving to version 2 takes both keys of a material, so both schemes can occur for one.
+pub const COMMITMENT_SCHEME_V2: &str = "poseidon-bn254-4-v2";
 pub const SIGNER_MATERIAL: &str = "70726f7669646572";
 pub const TLS_MATERIAL: &str = "746c73";
 
@@ -66,7 +71,7 @@ fn canonical_hex(value: &str, bytes: usize) -> Result<Vec<u8>> {
 
 fn check_commitment(key: &KeyCommitment) -> Result<()> {
     ensure!(
-        key.scheme == COMMITMENT_SCHEME,
+        key.scheme == COMMITMENT_SCHEME || key.scheme == COMMITMENT_SCHEME_V2,
         "unsupported commitment scheme"
     );
     let c = canonical_hex(&key.commitment, 32)?;
@@ -176,11 +181,13 @@ fn authenticate_inner(
             .cloned()
             .ok_or_else(|| anyhow!("key_commitments missing"))?,
     )?;
+    // One commitment per material and scheme: the version-1 and the version-2 key of one
+    // material are two keys, and both are taken while an app moves from one to the other.
     let mut materials = BTreeSet::new();
     for key in &keys {
         check_commitment(key)?;
         ensure!(
-            materials.insert(&key.material),
+            materials.insert((&key.material, &key.scheme)),
             "duplicate commitment material"
         );
         ensure!(
@@ -625,6 +632,55 @@ mod tests {
                     .is_some()
             );
         }
+    }
+
+    #[test]
+    fn one_material_may_have_a_version_1_and_a_version_2_key_but_one_of_each() {
+        let (mut runtime, mut events, signer, hash) = fixture();
+        let v1 = key("666465", 4);
+        let v2 = KeyCommitment {
+            scheme: COMMITMENT_SCHEME_V2.into(),
+            ..key("666465", 5)
+        };
+        let event = |k: &KeyCommitment| RuntimeEvent {
+            operation: "get_secret_resource".into(),
+            payload: json!({"app_id":"app", "material":"666465", "key_commitment":k,
+                "result":"success"}),
+            digest: None,
+            digest_matches: true,
+        };
+        for k in [&v1, &v2] {
+            runtime["key_commitments"]
+                .as_array_mut()
+                .unwrap()
+                .push(json!(k));
+            events.push(event(k));
+        }
+        let out = run(&runtime, &events, &signer, &hash);
+        assert!(out.identities_error.is_none(), "{:?}", out.identities_error);
+        assert_eq!(out.key_commitments.len(), 4);
+
+        // Two version-2 keys of one material is still the substitution this refuses.
+        let other = KeyCommitment {
+            scheme: COMMITMENT_SCHEME_V2.into(),
+            ..key("666465", 6)
+        };
+        let mut twice = runtime.clone();
+        twice["key_commitments"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!(other));
+        events.push(event(&other));
+        assert!(run(&twice, &events, &signer, &hash)
+            .identities_error
+            .is_some());
+
+        // And a scheme no tapp-server writes is refused.
+        let mut unknown = runtime.clone();
+        unknown["key_commitments"][3]["scheme"] = json!("poseidon-bn254-4-v3");
+        assert!(run(&unknown, &events, &signer, &hash)
+            .identities_error
+            .is_some());
     }
 
     #[test]

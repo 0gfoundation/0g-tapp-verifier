@@ -271,6 +271,13 @@ match both `runtime_data.key_commitments` and a replayed `get_secret_resource`
 event for the same app and material; that event must declare the same identity.
 Duplicate roles, conflicting material commitments, invalid curves or encodings,
 and mismatched addresses or TLS fingerprints yield no accepted typed metadata.
+Commitments are `poseidon-bn254-4-v1` or, from tappscan 0.6.1, `poseidon-bn254-4-v2`: the
+commitment to a KMS key of version 2 (tapp-server >= 0.12.0 against a KMS cluster with
+version-2 keys; 0g-tapp `docs/KMS.md`). An app moving to version-2 keys takes both keys of a
+material, so the rule is one commitment per material **and scheme**. A tappscan before
+0.6.1 rejects such a node's typed metadata (`unsupported commitment scheme`, or `duplicate
+commitment material`) and withdraws its identities; its node verdict is unaffected. Upgrade
+the Scan before a KMS cluster gains version-2 keys.
 On `/verify`, failed node policy likewise clears the typed metadata. Read-only
 app detail remains an observation cache, not an admission decision.
 
